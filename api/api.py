@@ -181,6 +181,8 @@ def init_run_status_db() -> None:
             except sqlite3.OperationalError:
                 pass
         conn.execute("CREATE INDEX IF NOT EXISTS idx_inference_records_run_id ON inference_jobs_records(run_id)")
+        _ensure_inference_filter_columns(conn)
+        conn.commit()
         conn.execute("""
             CREATE TABLE IF NOT EXISTS predictor_jobs (
                 run_id TEXT PRIMARY KEY,
@@ -222,6 +224,31 @@ def init_run_status_db() -> None:
             )
         """)
         conn.commit()
+
+
+def _ensure_inference_filter_columns(conn: sqlite3.Connection) -> None:
+    """ALTER idempotente. Comprueba PRAGMA table_info antes de agregar columnas."""
+    additions = {
+        "inference_jobs": {
+            "predictor_id": "TEXT",
+            "filter_mode": "TEXT",
+            "keep_frac": "REAL",
+            "candidates_total": "INTEGER",
+            "candidates_selected": "INTEGER",
+            "alphafold_runs": "INTEGER",
+        },
+        "inference_jobs_records": {
+            "pred_ptm": "REAL",
+            "pred_i_ptm": "REAL",
+            "filter_score": "REAL",
+            "selected": "INTEGER",
+        },
+    }
+    for table, columns in additions.items():
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, col_type in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
 
 
 def run_status_exists(run_id: str, task: str) -> bool:
@@ -631,6 +658,11 @@ class InferenceParams(BaseModel):
     rm_aa: str = "C"
     mpnn_sampling_temp: float = 0.1
     num_designs: int = 1
+    predictor_id: Optional[str] = None
+    keep_frac: Optional[float] = None
+    keep_min: Optional[int] = None
+    filter_mode: str = "top_frac"
+    score_threshold: Optional[float] = None
 
 class TrainRecord(BaseModel):
     seq: str
@@ -922,6 +954,160 @@ def run_mpnn(params: MPNNParams):
     }
 
 
+def _load_script_module(path: Path, name: str):
+    if not path.exists():
+        bundled = Path(__file__).resolve().parent.parent / "pipeline" / path.name
+        if bundled.exists():
+            path = bundled
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _filter_inference_with_predictor(run_id: str, params: "InferenceParams", run_log, input_pdb_arg: Optional[str]) -> None:
+    """MPNN ya corrió. Puntúa con el predictor y lanza AlphaFold solo sobre los elegidos."""
+    path = get_run_status_db_path()
+    try:
+        with sqlite3.connect(str(path)) as conn:
+            _ensure_inference_filter_columns(conn)
+            conn.commit()
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, seq, mpnn FROM inference_jobs_records WHERE run_id = ? ORDER BY n",
+                (run_id,),
+            ).fetchall()
+        seqs = [row["seq"] or "" for row in rows]
+        mpnn = np_array([float(row["mpnn"]) if row["mpnn"] is not None else 0.0 for row in rows])
+        temperature = np_array([float(params.mpnn_sampling_temp)] * len(rows))
+        inference_mod = _load_script_module(SCRIPT_INFERENCE_MODEL, "inference_filter")
+        annotated = None
+        if params.filter_mode == "none":
+            annotated = inference_mod.apply_predictor_filter(
+                seqs, mpnn, temperature, None, 0, "v1", "none", params.keep_frac, params.keep_min, params.score_threshold,
+            )
+        else:
+            from predictor.store import load_predictor, predictor_dir
+
+            manifest_path = Path(predictor_dir(params.predictor_id)) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            predictor = load_predictor(params.predictor_id)
+            annotated = inference_mod.apply_predictor_filter(
+                seqs,
+                mpnn,
+                temperature,
+                predictor,
+                int(manifest["seq_len"]),
+                str(manifest["feature_spec_version"]),
+                params.filter_mode,
+                params.keep_frac,
+                params.keep_min,
+                params.score_threshold,
+            )
+        with sqlite3.connect(str(path)) as conn:
+            for row, item in zip(rows, annotated):
+                conn.execute(
+                    """
+                    UPDATE inference_jobs_records
+                    SET pred_ptm = ?, pred_i_ptm = ?, filter_score = ?, selected = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        item["pred_ptm"],
+                        item["pred_i_ptm"],
+                        item["filter_score"],
+                        item["selected"],
+                        datetime.now(timezone.utc).isoformat(),
+                        row["id"],
+                    ),
+                )
+            conn.commit()
+        selected_rows = [row for row, item in zip(rows, annotated) if item["selected"]]
+        alphafold_runs = _alphafold_selected_rows(run_id, params, run_log, input_pdb_arg, selected_rows)
+        with sqlite3.connect(str(path)) as conn:
+            conn.execute(
+                """
+                UPDATE inference_jobs
+                SET predictor_id = ?, filter_mode = ?, keep_frac = ?,
+                    candidates_total = ?, candidates_selected = ?, alphafold_runs = ?
+                WHERE run_id = ?
+                """,
+                (
+                    params.predictor_id,
+                    params.filter_mode,
+                    params.keep_frac,
+                    len(rows),
+                    len(selected_rows),
+                    alphafold_runs,
+                    run_id,
+                ),
+            )
+            conn.commit()
+        run_status_update(run_id, TASK_INFERENCE, STATUS_COMPLETED, error_details=None)
+        inference_update_job_completed(run_id, STATUS_COMPLETED, None)
+        run_log.info(
+            "[INFERENCE] predictor filter done total=%d selected=%d alphafold=%d",
+            len(rows),
+            len(selected_rows),
+            alphafold_runs,
+        )
+    except Exception as exc:
+        msg = f"Inference predictor filter error: {exc}"
+        run_log.exception("[INFERENCE] %s", msg)
+        run_status_update(run_id, TASK_INFERENCE, STATUS_ERROR, error_details=msg)
+        inference_update_job_completed(run_id, STATUS_ERROR, msg)
+
+
+def np_array(values: list[float]):
+    import numpy as np
+
+    return np.asarray(values, dtype=np.float64)
+
+
+def _alphafold_selected_rows(run_id: str, params, run_log, input_pdb_arg: Optional[str], selected_rows: list) -> int:
+    """AlphaFold solo sobre las filas elegidas. Devuelve cuántas corridas intentó."""
+    module = _load_script_module(PIPELINE / "2_run_mpnn_af.py", "mpnn_af_filter")
+    if module is None or not hasattr(module, "run_alphafold_only"):
+        run_log.info("[INFERENCE] AlphaFold-only step skipped: run_alphafold_only not available")
+        return 0
+    ran = 0
+    for rec in selected_rows:
+        seq = rec["seq"]
+        if not seq:
+            continue
+        mpnn_val = rec["mpnn"]
+        energy_score = float(mpnn_val) if mpnn_val is not None else 0.0
+        ran += 1
+        try:
+            metrics = module.run_alphafold_only(
+                run_name=params.run_name,
+                seq=seq,
+                mpnn_score=energy_score,
+                contigs=params.contigs,
+                pdb_file=input_pdb_arg,
+                copies=params.copies,
+                initial_guess=params.initial_guess,
+                num_recycles=params.num_recycles,
+                use_multimer=params.use_multimer,
+                rm_aa=params.rm_aa,
+                run_id=run_id,
+                logger=run_log,
+            )
+            inference_update_record_af_metrics(
+                rec["id"],
+                metrics.get("plddt"),
+                metrics.get("ptm"),
+                metrics.get("i_ptm"),
+                metrics.get("pae"),
+                metrics.get("rmsd"),
+            )
+        except Exception as exc:
+            run_log.exception("[INFERENCE] Error running run_alphafold_only for record %s: %s", rec["id"], exc)
+    return ran
+
+
 def _run_inference_pipeline_worker(run_id: str, params_dict: dict) -> None:
     """
     Background worker for /run/inference.
@@ -1012,7 +1198,11 @@ def _run_inference_pipeline_worker(run_id: str, params_dict: dict) -> None:
                         None,  # rmsd
                     )
 
-        run_log.info("[INFERENCE] Saved initial inference records, starting surrogate inference (4_run_inference.py)")
+        run_log.info("[INFERENCE] Saved initial inference records")
+        if params.predictor_id:
+            _filter_inference_with_predictor(run_id, params, run_log, input_pdb_arg)
+            return
+        run_log.info("[INFERENCE] starting surrogate inference (4_run_inference.py)")
 
         # 2) Para cada registro, llamar a 4_run_inference.py para obtener ptm / iptm (predicciones del modelo surrogate)
         path = get_run_status_db_path()
@@ -1161,6 +1351,19 @@ def run_inference(params: InferenceParams):
     run_log.info("POST /run/inference started")
     run_log.info("Request parameters: %s", params.dict())
 
+    if params.predictor_id:
+        _predictor_id_or_400(params.predictor_id)
+        if params.filter_mode not in ("top_frac", "threshold", "none"):
+            raise HTTPException(status_code=400, detail=f"filter_mode inválido: {params.filter_mode}")
+        if params.filter_mode == "top_frac" and params.keep_frac is None:
+            raise HTTPException(status_code=400, detail="filter_mode=top_frac requiere keep_frac")
+        if params.filter_mode == "threshold" and params.score_threshold is None:
+            raise HTTPException(status_code=400, detail="filter_mode=threshold requiere score_threshold")
+        from predictor.store import predictor_dir
+
+        if not (Path(predictor_dir(params.predictor_id)) / "manifest.json").is_file():
+            raise HTTPException(status_code=404, detail=f"predictor '{params.predictor_id}' no existe")
+
     if run_status_exists(run_id, TASK_INFERENCE):
         run_log.warning("Duplicate run_id rejected: %s", run_id)
         raise HTTPException(status_code=409, detail=f"run_id '{run_id}' already exists for task {TASK_INFERENCE}")
@@ -1231,19 +1434,33 @@ def inference_status(run_id: str):
     with sqlite3.connect(str(path)) as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.execute(
-            "SELECT status, error_details, created_at, completed_at FROM inference_jobs WHERE run_id = ?",
+            """
+            SELECT status, error_details, created_at, completed_at,
+                   predictor_id, filter_mode, keep_frac, candidates_total,
+                   candidates_selected, alphafold_runs
+            FROM inference_jobs WHERE run_id = ?
+            """,
             (run_id,),
         )
         job = cur.fetchone()
         cur2 = conn.execute("SELECT COUNT(*) FROM inference_jobs_records WHERE run_id = ?", (run_id,))
         total_records = cur2.fetchone()[0]
     job_info = dict(job) if job else {}
-    return {
+    body = {
         **row,
         "job": job_info,
         "total_records": total_records,
         "log_file": str(get_log_path(run_id)),
     }
+    if job_info.get("predictor_id"):
+        total = job_info.get("candidates_total") or 0
+        selected = job_info.get("candidates_selected") or 0
+        body["predictor_id"] = job_info.get("predictor_id")
+        body["candidates_total"] = total
+        body["candidates_selected"] = selected
+        body["alphafold_runs"] = job_info.get("alphafold_runs")
+        body["alphafold_savings"] = (1.0 - (selected / total)) if total else None
+    return body
 
 
 @app.get("/run/inference/status/{run_id}/detail")
@@ -1264,7 +1481,8 @@ def inference_status_detail(
         conn.row_factory = sqlite3.Row
         cur = conn.execute(
             """
-            SELECT id, run_id, n, seq, mpnn, plddt, ptm, i_ptm, pae, i_pae, rmsd, status, created_at, updated_at
+            SELECT id, run_id, n, seq, mpnn, plddt, ptm, i_ptm, pae, i_pae, rmsd, status,
+                   pred_ptm, pred_i_ptm, filter_score, selected, created_at, updated_at
             FROM inference_jobs_records
             WHERE run_id = ?
             ORDER BY n

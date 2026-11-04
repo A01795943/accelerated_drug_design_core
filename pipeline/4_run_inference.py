@@ -10,7 +10,6 @@ from pathlib import Path
 
 import joblib
 import numpy as np
-import torch
 
 warnings.filterwarnings("ignore")
 
@@ -19,19 +18,23 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from common.logger import get_logger, resolve_run_id
-from esm2_embedder import ESM2Embedder
 
 base_path = _REPO_ROOT
 PROCESS_NAME = "4_run_inference.py"
 
 MODEL = None
 EMBEDDER = None
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = None
 
 
 def load_resources(logger=None):
     """Load model and embedder once."""
-    global MODEL, EMBEDDER
+    global MODEL, EMBEDDER, DEVICE
+    import torch
+    from esm2_embedder import ESM2Embedder
+
+    if DEVICE is None:
+        DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     if MODEL is None:
         model_path = os.path.join(base_path, "api", "model.pkl")
@@ -98,6 +101,81 @@ def main():
     run_logger.info("Finished in %.2f seconds", time.time() - t0)
     print(json.dumps(result))
     sys.exit(0 if result.get("error") is None else 1)
+
+
+def apply_predictor_filter(
+    seqs: list[str],
+    mpnn: np.ndarray,
+    temperature: np.ndarray,
+    predictor,
+    seq_len: int,
+    feature_spec_version: str,
+    filter_mode: str,
+    keep_frac: float | None,
+    keep_min: int | None,
+    score_threshold: float | None,
+) -> list[dict]:
+    """Puntúa candidatos con el predictor entrenado. No degrada si la spec o la longitud no coinciden."""
+    if filter_mode == "none":
+        return [
+            {"pred_ptm": None, "pred_i_ptm": None, "filter_score": None, "selected": 1}
+            for _ in seqs
+        ]
+    from predictor.featurizer import build_features_for_inference
+
+    bundle = build_features_for_inference(seqs, mpnn, temperature, seq_len, feature_spec_version)
+    if bundle.excluded_indices:
+        raise ValueError(
+            "longitud de binder distinta a la del predictor "
+            f"(seq_len={seq_len}, indices excluidos={bundle.excluded_indices}); no se degrada a sin filtro"
+        )
+    preds = predictor.predict(bundle)
+    scores = predictor.score(bundle)
+    mask = select_indices(scores, filter_mode, keep_frac, keep_min, score_threshold)
+    rows = []
+    for index, selected in enumerate(mask.tolist()):
+        rows.append(
+            {
+                "pred_ptm": None if "ptm" not in preds else float(preds["ptm"][index]),
+                "pred_i_ptm": None if "i_ptm" not in preds else float(preds["i_ptm"][index]),
+                "filter_score": float(scores[index]),
+                "selected": 1 if selected else 0,
+            }
+        )
+    return rows
+
+
+def select_indices(
+    scores: np.ndarray,
+    filter_mode: str,
+    keep_frac: float | None,
+    keep_min: int | None,
+    score_threshold: float | None,
+) -> np.ndarray:
+    """Máscara booleana de candidatos que pasan el filtro. Respeta keep_min."""
+    scores = np.asarray(scores, dtype=np.float64)
+    n = int(scores.shape[0])
+    floor = max(0, int(keep_min or 0))
+    if filter_mode == "none" or n == 0:
+        return np.ones(n, dtype=bool)
+    if filter_mode == "threshold":
+        if score_threshold is None:
+            raise ValueError("filter_mode=threshold requiere score_threshold")
+        chosen = scores >= float(score_threshold)
+        if int(chosen.sum()) < floor:
+            chosen = np.zeros(n, dtype=bool)
+            chosen[np.argsort(-scores, kind="mergesort")[: min(floor, n)]] = True
+        return chosen
+    if filter_mode != "top_frac":
+        raise ValueError(f"filter_mode desconocido: {filter_mode}")
+    if keep_frac is None:
+        raise ValueError("filter_mode=top_frac requiere keep_frac")
+    k = max(int(round(float(keep_frac) * n)), floor)
+    k = min(max(k, 0), n)
+    chosen = np.zeros(n, dtype=bool)
+    if k:
+        chosen[np.argsort(-scores, kind="mergesort")[:k]] = True
+    return chosen
 
 
 if __name__ == "__main__":

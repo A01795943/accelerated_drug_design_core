@@ -88,3 +88,5 @@ curl -s http://localhost:8000/train/predictor/status/demo_pred
 ```
 
 El ejemplo de arriba falla la validación de 50 filas a propósito; un body real lleva al menos 50 `records` con `seq` en formato `target/binder`, `ptm`, `i_ptm`, `mpnn` y `temperature`.
+
+`POST /run/inference` sigue usando el surrogate ESM2 + `api/model.pkl` (umbral `ptm >= 0.2` y `iptm >= 0.2`) cuando no se envía `predictor_id`. Con `predictor_id` carga el modelo del store, puntúa con el rank-average de `ptm` e `i_ptm` y corre AlphaFold solo sobre los que pasan. Campos opcionales: `keep_frac`, `keep_min`, `filter_mode` (`top_frac`, `threshold`, `none`) y `score_threshold`. `filter_mode=none` corre AlphaFold sobre todos (control o fallback si el predictor fue rechazado). Si la `feature_spec_version` o la longitud no coinciden, el job queda `ERROR`.

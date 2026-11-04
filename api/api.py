@@ -681,7 +681,7 @@ class TrainPredictorParams(BaseModel):
     predictor_id: Optional[str] = None
     records: list[TrainRecord]
     targets: list[str] = Field(default_factory=lambda: ["ptm", "i_ptm"])
-    kind: str = "h2o_automl"
+    kind: str = Field(default_factory=lambda: os.environ.get("PREDICTOR_DEFAULT_KIND", "h2o_automl"))
     top_frac: float = 0.10
     budget_frac: float = 0.10
     min_rec_at_10: float = 0.6
@@ -717,16 +717,49 @@ class PipelineParams(BaseModel):
 # --- Endpoints ---
 
 
+def _java_status() -> tuple[bool, str | None]:
+    import shutil
+    import subprocess
+    binary = shutil.which("java")
+    if not binary:
+        return False, None
+    try:
+        proc = subprocess.run([binary, "-version"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, None
+    line = (proc.stderr or proc.stdout or "").splitlines()
+    return True, (line[0] if line else None)
+
+
+def _predictors_dir_writable() -> bool:
+    from predictor.store import predictor_root
+    path = predictor_root()
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 @app.get("/health")
 def health():
-    """Check API and workspace."""
+    """Check API, workspace and whether this instance can train an H2O predictor."""
     logger.info("GET /health")
+    from predictor.registry import available_kinds
     scripts_ok = SCRIPT_RFDIFFUSION.exists() and SCRIPT_MPNN.exists() and SCRIPT_ROSETTA.exists()
+    java_ok, java_version = _java_status()
     return {
         "status": "ok",
         "workspace": str(WORKSPACE),
         "repo_copied": REPO.exists(),
         "scripts_available": scripts_ok,
+        "predictors_dir_writable": _predictors_dir_writable(),
+        "java_available": java_ok,
+        "java_version": java_version,
+        "available_predictor_kinds": available_kinds(),
     }
 
 

@@ -8,6 +8,8 @@ RUN apt-get update && apt-get install -y \
     wget \
     aria2 \
     unzip \
+    openjdk-17-jre-headless \
+    && java -version \
     && rm -rf /var/lib/apt/lists/*
 
 #INSTALAR DEPENDENCIAS 
@@ -31,7 +33,9 @@ RUN pip3 install \
     matplotlib \
     py3Dmol \
     ipywidgets \
-    fair-esm
+    fair-esm \
+    "h2o>=3.40,<4" \
+    "flaml>=2.1,<3"
 
 WORKDIR /workspace
 
@@ -83,14 +87,19 @@ RUN cd /workspace/PyRosetta4.Release.python310.linux.release-387/setup && python
 # Variables de entorno
 ENV DGLBACKEND=pytorch
 ENV PYTHONPATH="/workspace/RFdiffusion:${PYTHONPATH}"
+ENV PREDICTOR_DIR=/workspace/predictors
+ENV H2O_NTHREADS=-1
+ENV H2O_MAX_MEM=4g
+ENV PREDICTOR_DEFAULT_KIND=h2o_automl
 
 # INSTALAR JAX CON GPU
 RUN pip uninstall -y jax jaxlib
 RUN pip install --upgrade "jax[cuda12]" -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
 RUN pip install --upgrade --force-reinstall "jax[cuda12]" -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
 
-# Crear directorio de outputs
-RUN mkdir -p outputs logs
+# Crear directorio de outputs y el volumen de predictores
+RUN mkdir -p outputs logs /workspace/predictors
+VOLUME ["/workspace/predictors"]
 
 # Copy repo into container (build from repo root: docker build -f docker/Dockerfile -t drug-accelerator .)
 COPY . /workspace/repo

@@ -6,6 +6,7 @@ import ast
 import json
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -17,7 +18,8 @@ from typing import Optional
 
 import importlib.util
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -53,12 +55,14 @@ SCRIPT_RFDIFFUSION = PIPELINE / "1_run_rfdiffusion.py"
 SCRIPT_MPNN = PIPELINE / "2_run_mpnn_af.py"
 SCRIPT_ROSETTA = PIPELINE / "3_run_rosetta.py"
 SCRIPT_INFERENCE_MODEL = PIPELINE / "4_run_inference.py"
+SCRIPT_TRAIN_PREDICTOR = PIPELINE / "5_train_predictor.py"
 
 # Run status DB (file-based so child scripts can update it)
 RUN_STATUS_DB = OUTPUTS / "run_status.db"
 TASK_RD_DIFFUSION = "RD_DIFFUSION"
 TASK_MPNN_RF_DIFFUSION = "MPNN+RF_DIFFUSION"
 TASK_INFERENCE = "INFERENCE"
+TASK_PREDICTOR_TRAIN = "PREDICTOR_TRAIN"
 STATUS_RUNNING = "RUNNING"
 STATUS_COMPLETED = "COMPLETED"
 STATUS_ERROR = "ERROR"
@@ -177,6 +181,47 @@ def init_run_status_db() -> None:
             except sqlite3.OperationalError:
                 pass
         conn.execute("CREATE INDEX IF NOT EXISTS idx_inference_records_run_id ON inference_jobs_records(run_id)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS predictor_jobs (
+                run_id TEXT PRIMARY KEY,
+                predictor_id TEXT,
+                status TEXT,
+                task TEXT,
+                kind TEXT,
+                targets TEXT,
+                top_frac REAL,
+                budget_frac REAL,
+                min_rec_at_10 REAL,
+                cv_folds INTEGER,
+                seed INTEGER,
+                seq_len INTEGER,
+                training_rows INTEGER,
+                training_unique INTEGER,
+                temperatures TEXT,
+                selection_score REAL,
+                accepted INTEGER,
+                metrics_json TEXT,
+                selected_model TEXT,
+                error TEXT,
+                worker_pid INTEGER,
+                created_at TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS predictor_job_cv (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT,
+                fold INTEGER,
+                target TEXT,
+                model_id TEXT,
+                r2 REAL,
+                mae REAL,
+                spearman REAL,
+                rec_at_b REAL
+            )
+        """)
+        conn.commit()
 
 
 def run_status_exists(run_id: str, task: str) -> bool:
@@ -285,6 +330,16 @@ def mark_orphaned_runs(db_path: Optional[Path] = None) -> list[str]:
                    WHERE run_id = ? AND task = ? AND status = ?""",
                 (STATUS_ERROR, ORPHAN_ERROR, now, row["run_id"], row["task"], STATUS_RUNNING),
             )
+            if row["task"] == TASK_PREDICTOR_TRAIN:
+                try:
+                    conn.execute(
+                        """UPDATE predictor_jobs
+                           SET status = ?, error = ?, completed_at = ?
+                           WHERE run_id = ? AND status = ?""",
+                        (STATUS_ERROR, ORPHAN_ERROR, now, row["run_id"], STATUS_RUNNING),
+                    )
+                except sqlite3.OperationalError:
+                    pass
             marked.append(row["run_id"])
         conn.commit()
     if marked:
@@ -576,6 +631,33 @@ class InferenceParams(BaseModel):
     rm_aa: str = "C"
     mpnn_sampling_temp: float = 0.1
     num_designs: int = 1
+
+class TrainRecord(BaseModel):
+    seq: str
+    ptm: float
+    i_ptm: float
+    mpnn: float
+    temperature: float
+    pae: Optional[float] = None
+    i_pae: Optional[float] = None
+    plddt: Optional[float] = None
+    rmsd: Optional[float] = None
+
+
+class TrainPredictorParams(BaseModel):
+    run_id: str
+    predictor_id: Optional[str] = None
+    records: list[TrainRecord]
+    targets: list[str] = Field(default_factory=lambda: ["ptm", "i_ptm"])
+    kind: str = "h2o_automl"
+    top_frac: float = 0.10
+    budget_frac: float = 0.10
+    min_rec_at_10: float = 0.6
+    cv_folds: int = 5
+    seed: int = 42
+    automl: dict = Field(default_factory=dict)
+    overwrite: bool = False
+
 
 class RosettaParams(BaseModel):
     run_id: Optional[str] = Field(default=None, description="Run ID for centralized logging; generated if omitted")
@@ -1233,6 +1315,227 @@ def mpnn_status_detail(
         "batch_number": batch_number,
         "detail": detail,
     }
+
+
+_PREDICTOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _predictor_id_or_400(predictor_id: str) -> str:
+    if not _PREDICTOR_ID_RE.fullmatch(predictor_id or ""):
+        raise HTTPException(
+            status_code=400,
+            detail=f"predictor_id inválido (se espera ^[A-Za-z0-9_-]{{1,128}}$): {predictor_id!r}",
+        )
+    return predictor_id
+
+
+def _insert_predictor_job(run_id: str, predictor_id: str, params: TrainPredictorParams) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    path = get_run_status_db_path()
+    with sqlite3.connect(str(path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO predictor_jobs (
+                run_id, predictor_id, status, task, kind, targets, top_frac, budget_frac,
+                min_rec_at_10, cv_folds, seed, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                predictor_id,
+                STATUS_RUNNING,
+                TASK_PREDICTOR_TRAIN,
+                params.kind,
+                json.dumps(params.targets),
+                params.top_frac,
+                params.budget_frac,
+                params.min_rec_at_10,
+                params.cv_folds,
+                params.seed,
+                now,
+            ),
+        )
+        conn.commit()
+
+
+@app.post("/train/predictor")
+def train_predictor(params: TrainPredictorParams):
+    """Encola el entrenamiento de un predictor. Siempre asíncrono: el POST no entrena."""
+    if not params.run_id or not str(params.run_id).strip():
+        raise HTTPException(status_code=400, detail="run_id es obligatorio")
+    if len(params.records) < 50:
+        raise HTTPException(status_code=400, detail="records debe tener al menos 50 filas")
+    run_id = str(params.run_id).strip()
+    predictor_id = _predictor_id_or_400((params.predictor_id or f"{run_id}_pred").strip())
+    LOGS.mkdir(parents=True, exist_ok=True)
+    run_log = get_logger(run_id, "api.py")
+    run_log.info("POST /train/predictor started predictor_id=%s kind=%s rows=%d", predictor_id, params.kind, len(params.records))
+
+    if run_status_exists(run_id, TASK_PREDICTOR_TRAIN):
+        raise HTTPException(status_code=409, detail=f"run_id '{run_id}' already exists for task {TASK_PREDICTOR_TRAIN}")
+
+    from predictor.store import predictor_dir
+
+    manifest = Path(predictor_dir(predictor_id)) / "manifest.json"
+    if manifest.is_file() and not params.overwrite:
+        raise HTTPException(status_code=409, detail=f"predictor_id '{predictor_id}' ya existe; overwrite=false")
+
+    run_status_insert(run_id, TASK_PREDICTOR_TRAIN, STATUS_RUNNING)
+    _insert_predictor_job(run_id, predictor_id, params)
+
+    payload = params.model_dump() if hasattr(params, "model_dump") else params.dict()
+    payload["run_id"] = run_id
+    payload["predictor_id"] = predictor_id
+    params_path = OUTPUTS / f"{run_id}_train.json"
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
+    params_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    if not SCRIPT_TRAIN_PREDICTOR.exists():
+        run_status_update(run_id, TASK_PREDICTOR_TRAIN, STATUS_ERROR, error_details="Script not found")
+        raise HTTPException(status_code=500, detail=f"Script not found: {SCRIPT_TRAIN_PREDICTOR}")
+    cmd = [
+        "python3",
+        str(SCRIPT_TRAIN_PREDICTOR),
+        "--run_status_db",
+        str(get_run_status_db_path()),
+        "--params_json",
+        str(params_path),
+        "--run_id",
+        run_id,
+    ]
+    run_log.info("Launching subprocess: %s", " ".join(cmd))
+    try:
+        proc = subprocess.Popen(cmd, cwd=str(WORKSPACE), env=run_env_for_child(run_id))
+        run_status_set_worker_pid(run_id, TASK_PREDICTOR_TRAIN, proc.pid)
+        with sqlite3.connect(str(get_run_status_db_path())) as conn:
+            conn.execute(
+                "UPDATE predictor_jobs SET worker_pid = ? WHERE run_id = ?",
+                (proc.pid, run_id),
+            )
+            conn.commit()
+    except Exception:
+        run_log.exception("Failed to launch predictor training")
+        run_status_update(run_id, TASK_PREDICTOR_TRAIN, STATUS_ERROR, error_details="Failed to launch worker")
+        raise
+    return JSONResponse(
+        status_code=202,
+        content={
+            "status": "accepted",
+            "run_id": run_id,
+            "predictor_id": predictor_id,
+            "log_file": str(get_log_path(run_id)),
+        },
+    )
+
+
+def _cv_metrics(rows: list[dict]) -> dict:
+    """Promedio y desviación estándar de las métricas de CV, por target."""
+    import statistics
+
+    grouped: dict[str, dict[str, list[float]]] = {}
+    for row in rows:
+        bucket = grouped.setdefault(row["target"], {"r2": [], "mae": [], "spearman": [], "rec_at_b": []})
+        for key in bucket:
+            value = row.get(key)
+            if value is not None:
+                bucket[key].append(float(value))
+    summary = {}
+    for target, bucket in grouped.items():
+        summary[target] = {}
+        for key, values in bucket.items():
+            if not values:
+                summary[target][key] = None
+                summary[target][f"{key}_sd"] = None
+                continue
+            summary[target][key] = sum(values) / len(values)
+            summary[target][f"{key}_sd"] = statistics.pstdev(values) if len(values) > 1 else 0.0
+    return summary
+
+
+@app.get("/train/predictor/status/{run_id}")
+def train_predictor_status(run_id: str):
+    """Fila de predictor_jobs. Si COMPLETED, incluye métricas de CV, manifest y folds."""
+    path = get_run_status_db_path()
+    with sqlite3.connect(str(path)) as conn:
+        conn.row_factory = sqlite3.Row
+        job = conn.execute("SELECT * FROM predictor_jobs WHERE run_id = ?", (run_id,)).fetchone()
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"No predictor job for run_id '{run_id}'")
+        cv_rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT fold, target, model_id, r2, mae, spearman, rec_at_b FROM predictor_job_cv WHERE run_id = ? ORDER BY fold, target",
+                (run_id,),
+            ).fetchall()
+        ]
+    body = dict(job)
+    body["log_file"] = str(get_log_path(run_id))
+    if body.get("status") == STATUS_COMPLETED:
+        body["metrics"] = _cv_metrics(cv_rows)
+        body["cv"] = cv_rows
+        try:
+            from predictor.store import predictor_dir
+
+            manifest_path = Path(predictor_dir(body["predictor_id"])) / "manifest.json"
+            body["manifest"] = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else None
+        except Exception:
+            body["manifest"] = None
+    return body
+
+
+@app.get("/predictors")
+def list_predictors_endpoint():
+    from predictor.store import list_predictors
+
+    return {"predictors": list_predictors()}
+
+
+@app.get("/predictors/{predictor_id}")
+def get_predictor_endpoint(predictor_id: str):
+    from predictor.store import predictor_dir
+
+    _predictor_id_or_400(predictor_id)
+    manifest_path = Path(predictor_dir(predictor_id)) / "manifest.json"
+    if not manifest_path.is_file():
+        raise HTTPException(status_code=404, detail=f"predictor '{predictor_id}' no existe")
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+@app.delete("/predictors/{predictor_id}")
+def delete_predictor_endpoint(predictor_id: str):
+    from predictor.store import delete_predictor
+
+    _predictor_id_or_400(predictor_id)
+    try:
+        delete_predictor(predictor_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"status": "deleted", "predictor_id": predictor_id}
+
+
+@app.get("/predictors/{predictor_id}/export")
+def export_predictor_endpoint(predictor_id: str):
+    from predictor.store import export_predictor
+
+    _predictor_id_or_400(predictor_id)
+    try:
+        archive = export_predictor(predictor_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(archive, filename=Path(archive).name, media_type="application/gzip")
+
+
+@app.post("/predictors/import")
+def import_predictor_endpoint(file: UploadFile = File(...)):
+    from predictor.store import import_predictor
+
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
+    dest = OUTPUTS / f"import_{uuid.uuid4().hex}.tar.gz"
+    dest.write_bytes(file.file.read())
+    try:
+        return import_predictor(str(dest))
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/run/rosetta")

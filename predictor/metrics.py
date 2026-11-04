@@ -1,0 +1,90 @@
+"""Métricas de regresión y de selección del mejor modelo (rec@10%)."""
+from __future__ import annotations
+
+import numpy as np
+from scipy.stats import spearmanr
+
+
+def r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Coeficiente de determinación. 0.0 si la varianza real es nula."""
+    truth = np.asarray(y_true, dtype=np.float64)
+    pred = np.asarray(y_pred, dtype=np.float64)
+    ss_tot = float(np.sum((truth - truth.mean()) ** 2))
+    if ss_tot == 0.0:
+        return 0.0
+    ss_res = float(np.sum((truth - pred) ** 2))
+    return 1.0 - ss_res / ss_tot
+
+
+def mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Error absoluto medio."""
+    truth = np.asarray(y_true, dtype=np.float64)
+    pred = np.asarray(y_pred, dtype=np.float64)
+    if truth.size == 0:
+        return 0.0
+    return float(np.mean(np.abs(truth - pred)))
+
+
+def spearman(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Correlación de Spearman. 0.0 si no está definida."""
+    truth = np.asarray(y_true, dtype=np.float64)
+    pred = np.asarray(y_pred, dtype=np.float64)
+    if truth.size < 2:
+        return 0.0
+    coef = spearmanr(truth, pred).correlation
+    if coef is None or np.isnan(coef):
+        return 0.0
+    return float(coef)
+
+
+def p_at_k(y_true: np.ndarray, y_pred: np.ndarray, k: int) -> float:
+    """De los k mejores predichos, qué fracción está entre los k mejores reales."""
+    truth = np.asarray(y_true, dtype=np.float64)
+    pred = np.asarray(y_pred, dtype=np.float64)
+    n = int(truth.shape[0])
+    if k <= 0 or n == 0:
+        return 0.0
+    k = min(k, n)
+    true_top = set(np.argsort(-truth, kind="mergesort")[:k].tolist())
+    pred_top = np.argsort(-pred, kind="mergesort")[:k]
+    hits = sum(1 for index in pred_top if int(index) in true_top)
+    return hits / k
+
+
+def rec_at_b(y_true: np.ndarray, y_pred: np.ndarray, top_frac: float, budget_frac: float) -> float:
+    """De los K mejores reales, qué fracción cae en el presupuesto mejor predicho.
+
+    K = round(top_frac * n) y el presupuesto es round(budget_frac * n).
+    Con top_frac=0.10 y budget_frac=0.10 es el rec@10% que elige el modelo.
+    """
+    truth = np.asarray(y_true, dtype=np.float64)
+    pred = np.asarray(y_pred, dtype=np.float64)
+    n = int(truth.shape[0])
+    if n == 0:
+        return 0.0
+    k = int(round(top_frac * n))
+    budget = int(round(budget_frac * n))
+    if k <= 0 or budget <= 0:
+        return 0.0
+    k = min(k, n)
+    budget = min(budget, n)
+    true_top = set(np.argsort(-truth, kind="mergesort")[:k].tolist())
+    pred_top = set(np.argsort(-pred, kind="mergesort")[:budget].tolist())
+    return len(true_top & pred_top) / k
+
+
+def selection_score(
+    y_true_by_target: dict[str, np.ndarray],
+    y_pred_by_target: dict[str, np.ndarray],
+    top_frac: float,
+    budget_frac: float,
+) -> float:
+    """Promedio simple de rec@B% sobre los targets (ptm e i_ptm)."""
+    names = [name for name in y_true_by_target if name in y_pred_by_target]
+    if not names:
+        raise ValueError("no hay targets en común para selection_score")
+    scores = [
+        rec_at_b(y_true_by_target[name], y_pred_by_target[name], top_frac, budget_frac)
+        for name in names
+    ]
+    return float(np.mean(scores))

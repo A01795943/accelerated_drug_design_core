@@ -80,6 +80,8 @@ class H2OAutoMLPredictor(SequencePredictor):
         self._config: dict = {}
         self._predictor_id = ""
         self._created_at = ""
+        self._leaderboard: list[dict] = []
+        self._importance: dict[str, list[dict]] = {}
 
     def fit(self, features: FeatureBundle, labels: dict[str, np.ndarray], config: dict) -> None:
         _ensure_cluster(config)
@@ -109,6 +111,38 @@ class H2OAutoMLPredictor(SequencePredictor):
             )
             automl.train(y=target, training_frame=hf)
             self._models[target] = automl.leader
+            self._remember_h2o(target, automl, sort_metric)
+
+    def _remember_h2o(self, target: str, automl: H2OAutoML, sort_metric: str) -> None:
+        metric_col = sort_metric.lower()
+        try:
+            board = automl.leaderboard.as_data_frame()
+            for _, row in board.iterrows():
+                value = row[metric_col] if metric_col in board.columns else None
+                self._leaderboard.append({
+                    "target": target,
+                    "model": str(row["model_id"]),
+                    "cv_metric": None if value is None else float(value),
+                    "train_time_ms": None,
+                })
+        except Exception as exc:
+            logger.warning("no se pudo leer el leaderboard de %s: %s", target, exc)
+        try:
+            table = automl.leader.varimp(use_pandas=True)
+            if table is None:
+                return
+            ranked = []
+            for _, row in table.iterrows():
+                ranked.append({
+                    "feature": str(row.iloc[0]),
+                    "importance": float(row.iloc[1]),
+                })
+            self._importance[target] = ranked
+        except Exception as exc:
+            logger.warning("no se pudo leer la importancia de %s: %s", target, exc)
+
+    def diagnostics(self) -> dict:
+        return {"leaderboard": list(self._leaderboard), "importance": dict(self._importance)}
 
     def predict(self, features: FeatureBundle) -> dict[str, np.ndarray]:
         _ensure_cluster(self._config)

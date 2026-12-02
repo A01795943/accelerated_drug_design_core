@@ -24,7 +24,7 @@ if str(_REPO_ROOT) not in sys.path:
 from common.logger import get_logger, resolve_run_id  # noqa: E402
 from predictor.base import PredictorMetadata  # noqa: E402
 from predictor.featurizer import FEATURE_SPEC_VERSION, FeatureBundle, build_features, dedup_by_binder  # noqa: E402
-from predictor.metrics import mae, r2, rec_at_b, selection_score, spearman  # noqa: E402
+from predictor.metrics import mae, r2, rec_at_b, spearman, target_report  # noqa: E402
 from predictor.registry import get_predictor_class  # noqa: E402
 from predictor.store import save_predictor  # noqa: E402
 
@@ -86,6 +86,41 @@ def _slice_labels(labels: dict[str, np.ndarray], indices: np.ndarray) -> dict[st
     return {name: values[indices] for name, values in labels.items()}
 
 
+def iter_group_folds(binders: np.ndarray, n_splits: int, seed: int):
+    """GroupKFold por secuencia. Una secuencia duplicada no puede caer en train y test."""
+    from sklearn.model_selection import GroupKFold
+
+    binders = np.asarray(binders)
+    order = np.random.RandomState(seed).permutation(len(binders))
+    groups = binders[order]
+    splitter = GroupKFold(n_splits=n_splits)
+    for train_rel, test_rel in splitter.split(np.zeros(len(order)), groups=groups):
+        yield order[train_rel], order[test_rel]
+
+
+def _learning_curve(cls, bundle: FeatureBundle, labels: dict[str, np.ndarray], binders: np.ndarray, target: str, automl: dict, seed: int) -> list[dict]:
+    """Spearman y r2 en un test fijo, entrenando con el 25/50/75/100% del resto."""
+    if len(binders) < 5:
+        return []
+    train_idx, test_idx = next(iter_group_folds(binders, 5, seed))
+    order = np.random.RandomState(seed).permutation(train_idx)
+    curve = []
+    for fraction in (0.25, 0.50, 0.75, 1.0):
+        take = max(1, int(round(len(order) * fraction)))
+        chosen = order[:take]
+        model = cls()
+        model.fit(_slice_bundle(bundle, chosen), _slice_labels(labels, chosen), automl)
+        pred = model.predict(_slice_bundle(bundle, test_idx))[target]
+        curve.append({
+            "fraction": fraction,
+            "target": target,
+            "n_train": int(take),
+            "spearman": spearman(labels[target][test_idx], pred),
+            "r2": r2(labels[target][test_idx], pred),
+        })
+    return curve
+
+
 def _library_versions() -> dict:
     versions = {"numpy": np.__version__}
     try:
@@ -111,6 +146,8 @@ def run_training(params: dict, db_path: str, run_logger) -> None:
     top_frac = float(params.get("top_frac", 0.10))
     budget_frac = float(params.get("budget_frac", 0.10))
     min_rec = float(params.get("min_rec_at_10", 0.6))
+    acceptance_target = str(params.get("acceptance_target") or "i_ptm")
+    learning_curve = bool(params.get("learning_curve", True))
     cv_folds = int(params.get("cv_folds", 5))
     seed = int(params.get("seed", 42))
     automl = dict(params.get("automl") or {})
@@ -153,37 +190,39 @@ def run_training(params: dict, db_path: str, run_logger) -> None:
         return
 
     labels = {name: frame[name].to_numpy(dtype=np.float64) for name in targets}
+    if acceptance_target not in labels:
+        _finish(db_path, run_id, STATUS_ERROR, f"el target de aceptación '{acceptance_target}' no está en el entrenamiento")
+        return
     if any(np.isnan(values).any() for values in labels.values()):
         _finish(db_path, run_id, STATUS_ERROR, "hay etiquetas nulas en ptm o i_ptm tras el dedup")
         return
-
-    from sklearn.model_selection import KFold
 
     if training_unique < cv_folds:
         _finish(db_path, run_id, STATUS_ERROR, f"cv_folds={cv_folds} es mayor que las secuencias únicas ({training_unique})")
         return
 
-    splitter = KFold(n_splits=cv_folds, shuffle=True, random_state=seed)
     fold_scores: list[float] = []
     per_target: dict[str, dict[str, list[float]]] = {name: {"r2": [], "mae": [], "spearman": [], "rec_at_b": []} for name in targets}
+    oof = {name: np.full(training_unique, np.nan) for name in targets}
     started = time.time()
-    indices = np.arange(training_unique)
+    binders = frame["binder"].to_numpy()
     try:
         cls = get_predictor_class(kind)
     except ValueError as exc:
         _finish(db_path, run_id, STATUS_ERROR, str(exc))
         return
 
-    for fold, (train_idx, test_idx) in enumerate(splitter.split(indices)):
+    for fold, (train_idx, test_idx) in enumerate(iter_group_folds(binders, cv_folds, seed)):
         fold_started = time.time()
         model = cls()
         model.fit(_slice_bundle(bundle, train_idx), _slice_labels(labels, train_idx), automl)
         preds = model.predict(_slice_bundle(bundle, test_idx))
         model_id = model.metadata().selected_model
         truth = _slice_labels(labels, test_idx)
-        fold_score = selection_score(truth, preds, top_frac, budget_frac)
+        fold_score = rec_at_b(truth[acceptance_target], preds[acceptance_target], top_frac, budget_frac)
         fold_scores.append(fold_score)
         for target in targets:
+            oof[target][test_idx] = preds[target]
             scores = {
                 "r2": r2(truth[target], preds[target]),
                 "mae": mae(truth[target], preds[target]),
@@ -206,20 +245,33 @@ def run_training(params: dict, db_path: str, run_logger) -> None:
             time.time() - fold_started,
         )
 
-    score = float(np.mean(fold_scores))
+    score = float(rec_at_b(labels[acceptance_target], oof[acceptance_target], top_frac, budget_frac))
     accepted = score >= min_rec
     metrics = {
-        target: {
+        target: target_report(labels[target], oof[target], top_frac, budget_frac, seed)
+        for target in targets
+    }
+    for target, bucket in per_target.items():
+        metrics[target]["fold_mean"] = {
             key: float(np.mean(values)) if values else None
             for key, values in bucket.items()
         }
-        for target, bucket in per_target.items()
-    }
     metrics["selection_score"] = score
+    metrics["acceptance_target"] = acceptance_target
+    metrics["metrics_available"] = True
+    metrics["training_unique"] = training_unique
     temperatures = sorted({float(value) for value in frame["temperature"].dropna().tolist()})
 
     final = cls()
     final.fit(bundle, labels, automl)
+    diagnostics = final.diagnostics() if hasattr(final, "diagnostics") else {}
+    metrics["leaderboard"] = list(diagnostics.get("leaderboard") or [])
+    metrics["importance"] = dict(diagnostics.get("importance") or {})
+    metrics["learning_curve"] = (
+        _learning_curve(cls, bundle, labels, binders, acceptance_target, automl, seed)
+        if learning_curve
+        else []
+    )
     selected = final.metadata().selected_model
     meta = PredictorMetadata(
         predictor_id=params["predictor_id"],
@@ -237,7 +289,20 @@ def run_training(params: dict, db_path: str, run_logger) -> None:
         min_rec_at_10=min_rec,
         library_versions=_library_versions(),
     )
-    save_predictor(final, meta)
+    directory = save_predictor(final, meta)
+    oof_payload = {
+        "seed": seed,
+        "seq_id": frame["binder"].astype(str).tolist(),
+        "targets": {
+            name: {
+                "y_true": labels[name].tolist(),
+                "y_pred": [None if np.isnan(value) else float(value) for value in oof[name]],
+                "metrics": metrics[name],
+            }
+            for name in targets
+        },
+    }
+    Path(directory, "oof.json").write_text(json.dumps(oof_payload), encoding="utf-8")
     if kind == "h2o_automl":
         try:
             from predictor.drivers.h2o_automl import shutdown_cluster_if_started

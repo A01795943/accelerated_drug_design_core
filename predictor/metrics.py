@@ -25,6 +25,15 @@ def mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return float(np.mean(np.abs(truth - pred)))
 
 
+def rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Raíz del error cuadrático medio."""
+    truth = np.asarray(y_true, dtype=np.float64)
+    pred = np.asarray(y_pred, dtype=np.float64)
+    if truth.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean((truth - pred) ** 2)))
+
+
 def spearman(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     """Correlación de Spearman. 0.0 si no está definida."""
     truth = np.asarray(y_true, dtype=np.float64)
@@ -88,3 +97,60 @@ def selection_score(
         for name in names
     ]
     return float(np.mean(scores))
+
+
+def enrichment(precision: float, k: int, n: int) -> float:
+    """precision@K dividida por la precisión que daría el azar (K/N)."""
+    if k <= 0 or n <= 0 or precision < 0:
+        return 0.0
+    expected = k / n
+    if expected == 0.0:
+        return 0.0
+    return float(precision / expected)
+
+
+def bootstrap_ci(stat, y_true: np.ndarray, y_pred: np.ndarray, n_boot: int = 1000, seed: int = 42) -> list[float]:
+    """Percentiles 2.5 y 97.5 de una métrica re-muestreando filas con reposición."""
+    truth = np.asarray(y_true, dtype=np.float64)
+    pred = np.asarray(y_pred, dtype=np.float64)
+    n = int(truth.shape[0])
+    if n == 0:
+        return [0.0, 0.0]
+    rng = np.random.default_rng(seed)
+    values = np.empty(n_boot, dtype=np.float64)
+    for i in range(n_boot):
+        chosen = rng.integers(0, n, n)
+        values[i] = float(stat(truth[chosen], pred[chosen]))
+    low, high = np.percentile(values, [2.5, 97.5])
+    return [float(low), float(high)]
+
+
+def target_report(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    top_frac: float,
+    budget_frac: float,
+    seed: int = 42,
+    n_boot: int = 1000,
+) -> dict:
+    """Métricas OOF de un target, con IC 95% de r2 y Spearman."""
+    truth = np.asarray(y_true, dtype=np.float64)
+    pred = np.asarray(y_pred, dtype=np.float64)
+    n = int(truth.shape[0])
+    k = int(round(top_frac * n))
+    k = min(max(k, 0), n)
+    precision = p_at_k(truth, pred, k)
+    return {
+        "r2": r2(truth, pred),
+        "mae": mae(truth, pred),
+        "rmse": rmse(truth, pred),
+        "spearman": spearman(truth, pred),
+        "precision_at_k": precision,
+        "k": k,
+        "rec_at_10": rec_at_b(truth, pred, 0.10, 0.10),
+        "rec_at_b": rec_at_b(truth, pred, top_frac, budget_frac),
+        "enrichment": enrichment(precision, k, n),
+        "r2_ci95": bootstrap_ci(r2, truth, pred, n_boot, seed),
+        "spearman_ci95": bootstrap_ci(spearman, truth, pred, n_boot, seed),
+        "n": n,
+    }

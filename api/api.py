@@ -703,6 +703,8 @@ class TrainPredictorParams(BaseModel):
     seed: int = 42
     automl: dict = Field(default_factory=dict)
     overwrite: bool = False
+    acceptance_target: str = "i_ptm"
+    learning_curve: bool = True
 
 
 class RosettaParams(BaseModel):
@@ -1773,8 +1775,7 @@ def list_predictors_endpoint():
     return {"predictors": list_predictors()}
 
 
-@app.get("/predictors/{predictor_id}")
-def get_predictor_endpoint(predictor_id: str):
+def _predictor_manifest(predictor_id: str) -> dict:
     from predictor.store import predictor_dir
 
     _predictor_id_or_400(predictor_id)
@@ -1782,6 +1783,72 @@ def get_predictor_endpoint(predictor_id: str):
     if not manifest_path.is_file():
         raise HTTPException(status_code=404, detail=f"predictor '{predictor_id}' no existe")
     return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _metrics_available(manifest: dict) -> bool:
+    metrics = manifest.get("metrics") if isinstance(manifest.get("metrics"), dict) else {}
+    return bool(metrics.get("metrics_available"))
+
+
+@app.get("/predictors/{predictor_id}")
+def get_predictor_endpoint(predictor_id: str):
+    return _predictor_manifest(predictor_id)
+
+
+@app.get("/predictors/{predictor_id}/metrics")
+def predictor_metrics_endpoint(predictor_id: str):
+    """Métricas OOF del manifest. Un predictor viejo responde metrics_available=false."""
+    manifest = _predictor_manifest(predictor_id)
+    if not _metrics_available(manifest):
+        return {"predictor_id": predictor_id, "metrics_available": False}
+    metrics = dict(manifest.get("metrics") or {})
+    metrics["predictor_id"] = predictor_id
+    metrics["metrics_available"] = True
+    metrics["training_unique"] = manifest.get("training_unique")
+    metrics["accepted"] = manifest.get("accepted")
+    metrics["selected_model"] = manifest.get("selected_model")
+    return metrics
+
+
+@app.get("/predictors/{predictor_id}/oof")
+def predictor_oof_endpoint(predictor_id: str, target: str = "i_ptm", max_points: int = 3000):
+    """Muestreo de predicciones OOF. Las métricas se calculan con todos los puntos."""
+    from predictor.store import predictor_dir
+
+    _predictor_id_or_400(predictor_id)
+    if not _metrics_available(_predictor_manifest(predictor_id)):
+        return {"predictor_id": predictor_id, "metrics_available": False, "points": [], "total": 0, "shown": 0}
+    oof_path = Path(predictor_dir(predictor_id)) / "oof.json"
+    if not oof_path.is_file():
+        return {"predictor_id": predictor_id, "metrics_available": False, "points": [], "total": 0, "shown": 0}
+    payload = json.loads(oof_path.read_text(encoding="utf-8"))
+    bucket = (payload.get("targets") or {}).get(target)
+    if not bucket:
+        raise HTTPException(status_code=404, detail=f"el predictor no tiene OOF para '{target}'")
+    y_true = bucket.get("y_true") or []
+    y_pred = bucket.get("y_pred") or []
+    seq_ids = payload.get("seq_id") or []
+    total = len(y_true)
+    limit = max(1, min(int(max_points), 3000))
+    indexes = list(range(total))
+    if total > limit:
+        import numpy as np
+
+        rng = np.random.default_rng(int(payload.get("seed") or 42))
+        indexes = sorted(int(value) for value in rng.choice(total, size=limit, replace=False))
+    points = [
+        {"seq_id": seq_ids[i] if i < len(seq_ids) else None, "y_true": y_true[i], "y_pred": y_pred[i]}
+        for i in indexes
+    ]
+    return {
+        "predictor_id": predictor_id,
+        "metrics_available": True,
+        "target": target,
+        "total": total,
+        "shown": len(points),
+        "metrics": bucket.get("metrics"),
+        "points": points,
+    }
 
 
 @app.delete("/predictors/{predictor_id}")

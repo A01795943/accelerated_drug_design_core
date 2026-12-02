@@ -30,6 +30,8 @@ class FlamlAutoMLPredictor(SequencePredictor):
         self._seq_len = 0
         self._predictor_id = ""
         self._created_at = ""
+        self._leaderboard: list[dict] = []
+        self._importance: dict[str, list[dict]] = {}
 
     def fit(self, features: FeatureBundle, labels: dict[str, np.ndarray], config: dict) -> None:
         self._targets = list(labels.keys())
@@ -51,6 +53,40 @@ class FlamlAutoMLPredictor(SequencePredictor):
                 seed=seed,
             )
             self._models[target] = automl
+            self._remember_flaml(target, automl, list(frame.columns))
+
+    def _remember_flaml(self, target: str, automl: AutoML, columns: list[str]) -> None:
+        losses = getattr(automl, "best_loss_per_estimator", None) or {}
+        for name, loss in losses.items():
+            try:
+                metric = float(loss)
+            except (TypeError, ValueError):
+                metric = None
+            self._leaderboard.append({
+                "target": target,
+                "model": str(name),
+                "cv_metric": metric,
+                "train_time_ms": None,
+            })
+        estimator = getattr(automl, "best_estimator", None)
+        model = getattr(automl, "model", None)
+        if estimator is None and model is not None:
+            estimator = getattr(model, "estimator", None)
+        importances = getattr(estimator, "feature_importances_", None)
+        if importances is None:
+            return
+        pairs = sorted(
+            (
+                {"feature": columns[i] if i < len(columns) else str(i), "importance": float(value)}
+                for i, value in enumerate(np.asarray(importances).tolist())
+            ),
+            key=lambda item: item["importance"],
+            reverse=True,
+        )
+        self._importance[target] = pairs
+
+    def diagnostics(self) -> dict:
+        return {"leaderboard": list(self._leaderboard), "importance": dict(self._importance)}
 
     def predict(self, features: FeatureBundle) -> dict[str, np.ndarray]:
         frame = features.as_dataframe()

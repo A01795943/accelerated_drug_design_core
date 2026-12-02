@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import random
 import sys
 import time
 import warnings
@@ -176,6 +177,31 @@ def select_indices(
     if k:
         chosen[np.argsort(-scores, kind="mergesort")[:k]] = True
     return chosen
+
+
+def apply_validation_holdout(rows: list[dict], validation_frac: float | None, seed_key: str) -> int:
+    """Marca una fracción del conjunto completo, tomada de las no seleccionadas, como holdout.
+
+    Esas filas quedan selected=1 e is_validation=1 para que igual pasen a AlphaFold.
+    validation_frac None o 0 no marca ninguna. Si hay menos rechazadas que el cupo, marca las que hay.
+    El RNG sale de seed_key (el run_id) para que el mismo job repita la misma muestra.
+    """
+    for row in rows:
+        row["is_validation"] = 0
+    if validation_frac is None or float(validation_frac) <= 0 or not rows:
+        return 0
+    k = int(round(float(validation_frac) * len(rows)))
+    if k <= 0:
+        return 0
+    rejects = [index for index, row in enumerate(rows) if not row.get("selected")]
+    rng = random.Random(seed_key)
+    rng.shuffle(rejects)
+    marked = 0
+    for index in rejects[:k]:
+        rows[index]["selected"] = 1
+        rows[index]["is_validation"] = 1
+        marked += 1
+    return marked
 
 
 if __name__ == "__main__":

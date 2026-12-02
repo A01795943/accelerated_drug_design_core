@@ -152,6 +152,50 @@ def test_filter_runs_alphafold_only_on_selected(tmp_path, monkeypatch):
     assert job["status"] == "COMPLETED"
 
 
+def test_validation_holdout_is_deterministic_and_skips_already_selected():
+    rows = [{"selected": 1 if index < 2 else 0} for index in range(10)]
+    marked = inf.apply_validation_holdout(rows, 0.2, "run-a")
+    again = [{"selected": 1 if index < 2 else 0} for index in range(10)]
+    inf.apply_validation_holdout(again, 0.2, "run-a")
+    assert marked == 2
+    assert [row["is_validation"] for row in rows] == [row["is_validation"] for row in again]
+    assert sum(row["selected"] for row in rows) == 4
+    assert all(row["is_validation"] == 0 or row["selected"] == 1 for row in rows)
+    assert all(index >= 2 for index, row in enumerate(rows) if row["is_validation"])
+    none = [{"selected": 0}]
+    assert inf.apply_validation_holdout(none, 0, "run-a") == 0
+    assert none[0]["is_validation"] == 0
+
+
+def test_sample_only_writes_sequences_without_alphafold(tmp_path):
+    import test_mpnn_unique as unique
+
+    sequences = [unique._seq(letter * 14) for letter in "CDEF"]
+    af_model = unique._Af()
+    factory = unique._Factory(sequences)
+    stats = unique.run_unique_design(
+        loc=str(tmp_path),
+        af_model=af_model,
+        mk_mpnn_model=factory,
+        num_seqs=3,
+        max_attempts=10,
+        temperature=0.4,
+        base_seed=527,
+        num_recycles=1,
+        af_terms=unique.AF_TERMS,
+        known_keys=set(),
+        sample_only=True,
+    )
+    assert stats["sample_only"] is True
+    assert stats["accepted"] == 3
+    assert stats["skipped_db_duplicates"] == 0
+    assert af_model.predicted == []
+    assert not (tmp_path / "best.pdb").exists()
+    rows = unique._csv_rows(tmp_path)
+    assert [row["seq"].split("/")[-1] for row in rows] == ["C" * 14, "D" * 14, "E" * 14]
+    assert "ptm" not in rows[0]
+
+
 class _Log:
     def info(self, *args, **kwargs):
         return None

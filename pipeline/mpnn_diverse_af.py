@@ -78,6 +78,11 @@ def main():
         default=None,
         help="Memory cap per round. Default 32; measure_mpnn_steps.py probes batch sizes up to 200.",
     )
+    parser.add_argument(
+        "--sample_only",
+        action="store_true",
+        help="Dedup and write sequences without AlphaFold. The AF model is still prepared so the binder length is known.",
+    )
     args = parser.parse_args()
 
     run_id = resolve_run_id(args.run_id)
@@ -186,6 +191,7 @@ def main():
         logger=run_logger,
         round_size=args.round_size,
         max_round_size=args.max_round_size if args.max_round_size is not None else DEFAULT_MAX_ROUND_SIZE,
+        sample_only=args.sample_only,
     )
     run_logger.info("mpnn_diverse_af.py finished in %.2f seconds", time.time() - t0)
 

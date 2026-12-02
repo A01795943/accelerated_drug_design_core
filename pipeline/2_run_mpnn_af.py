@@ -211,6 +211,7 @@ def run_proteinmpnn_alphafold(
     seed: int | None = None,
     exclude_seqs_file: str | None = None,
     max_attempts: int | None = None,
+    sample_only: bool = False,
     run_id: str | None = None,
     logger=None,
 ) -> bool:
@@ -250,6 +251,8 @@ def run_proteinmpnn_alphafold(
         opts.append(f"--exclude_seqs_file={exclude_seqs_file}")
     if max_attempts is not None:
         opts.append(f"--max_attempts={int(max_attempts)}")
+    if sample_only:
+        opts.append("--sample_only")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     mpnn_diverse_af_script = os.path.join(script_dir, "mpnn_diverse_af.py")
@@ -627,6 +630,7 @@ def main():
     parser.add_argument("--seed", type=int, default=None, help="Base MPNN sampling seed; omit to keep current randomness")
     parser.add_argument("--exclude_seqs_file", type=str, default=None, help="Binder sequences to skip before AlphaFold")
     parser.add_argument("--max_attempts", type=int, default=None, help="Cap on ProteinMPNN samples; default is num_seqs*20")
+    parser.add_argument("--sample_only", action="store_true", help="Unique MPNN sampling without AlphaFold")
     args = parser.parse_args()
 
     run_id = resolve_run_id(args.run_id)
@@ -653,15 +657,17 @@ def main():
         seed=args.seed,
         exclude_seqs_file=args.exclude_seqs_file,
         max_attempts=args.max_attempts,
+        sample_only=args.sample_only,
         run_id=run_id,
         logger=run_logger,
     )
     try:
-        if args.use_alphafold:
+        if args.use_alphafold or args.sample_only:
             success = run_proteinmpnn_alphafold(**common_kwargs)
         else:
             common_kwargs.pop("exclude_seqs_file", None)
             common_kwargs.pop("max_attempts", None)
+            common_kwargs.pop("sample_only", None)
             success = run_proteinmpnn_only(**common_kwargs)
     except Exception:
         run_logger.exception("%s failed with exception", PROCESS_NAME)

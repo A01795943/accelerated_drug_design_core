@@ -242,6 +242,7 @@ def _ensure_inference_filter_columns(conn: sqlite3.Connection) -> None:
             "pred_i_ptm": "REAL",
             "filter_score": "REAL",
             "selected": "INTEGER",
+            "is_validation": "INTEGER",
         },
     }
     for table, columns in additions.items():
@@ -663,6 +664,19 @@ class InferenceParams(BaseModel):
     keep_min: Optional[int] = None
     filter_mode: str = "top_frac"
     score_threshold: Optional[float] = None
+    seed: Optional[int] = Field(default=None, description="Base MPNN sampling seed; honored on the predictor_id path")
+    exclude_binder_seqs: Optional[list[str]] = Field(
+        default=None,
+        description="Binder sequences already stored; skipped before scoring when predictor_id is set",
+    )
+    max_attempts: Optional[int] = Field(
+        default=None,
+        description="Stop unique sampling after this many attempts; the core uses num_seqs*20 when omitted",
+    )
+    validation_frac: Optional[float] = Field(
+        default=None,
+        description="Fraction of all candidates drawn from the rejects and sent to AlphaFold as is_validation. Omitted with predictor_id means 0.05; explicit 0 disables it.",
+    )
 
 class TrainRecord(BaseModel):
     seq: str
@@ -1039,12 +1053,14 @@ def _filter_inference_with_predictor(run_id: str, params: "InferenceParams", run
                 params.keep_min,
                 params.score_threshold,
             )
+        holdout = params.validation_frac if params.validation_frac is not None else 0.05
+        inference_mod.apply_validation_holdout(annotated, holdout, run_id)
         with sqlite3.connect(str(path)) as conn:
             for row, item in zip(rows, annotated):
                 conn.execute(
                     """
                     UPDATE inference_jobs_records
-                    SET pred_ptm = ?, pred_i_ptm = ?, filter_score = ?, selected = ?, updated_at = ?
+                    SET pred_ptm = ?, pred_i_ptm = ?, filter_score = ?, selected = ?, is_validation = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -1052,6 +1068,7 @@ def _filter_inference_with_predictor(run_id: str, params: "InferenceParams", run
                         item["pred_i_ptm"],
                         item["filter_score"],
                         item["selected"],
+                        item.get("is_validation") or 0,
                         datetime.now(timezone.utc).isoformat(),
                         row["id"],
                     ),
@@ -1190,6 +1207,21 @@ def _run_inference_pipeline_worker(run_id: str, params_dict: dict) -> None:
             "--num_recycles", str(params.num_recycles),
             "--rm_aa", params.rm_aa,
         ])
+        # El camino ESM2 (sin predictor_id) no deduplica. Con predictor se muestrean secuencias únicas
+        # y AlphaFold corre después, solo sobre las elegidas.
+        if params.predictor_id:
+            mpnn_args.append("--sample_only")
+            if params.seed is not None:
+                mpnn_args.extend(["--seed", str(params.seed)])
+            if params.exclude_binder_seqs:
+                exclude_path = OUTPUTS / f"{mpnn_run_id}_exclude_seqs.txt"
+                exclude_path.write_text(
+                    "\n".join(seq.strip() for seq in params.exclude_binder_seqs if seq and seq.strip()) + "\n",
+                    encoding="utf-8",
+                )
+                mpnn_args.extend(["--exclude_seqs_file", str(exclude_path)])
+            if params.max_attempts is not None:
+                mpnn_args.extend(["--max_attempts", str(params.max_attempts)])
 
         mpnn_args = ["--run_id", mpnn_run_id, "--run_status_db", str(get_run_status_db_path())] + mpnn_args
 
@@ -1515,7 +1547,7 @@ def inference_status_detail(
         cur = conn.execute(
             """
             SELECT id, run_id, n, seq, mpnn, plddt, ptm, i_ptm, pae, i_pae, rmsd, status,
-                   pred_ptm, pred_i_ptm, filter_score, selected, created_at, updated_at
+                   pred_ptm, pred_i_ptm, filter_score, selected, is_validation, created_at, updated_at
             FROM inference_jobs_records
             WHERE run_id = ?
             ORDER BY n

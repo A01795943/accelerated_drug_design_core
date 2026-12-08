@@ -93,6 +93,37 @@ def _score_at(scores, index: int) -> float:
     return float(scores)
 
 
+def _write_sampled_only(loc, accepted, attempts, skipped_db, skipped_batch, sec_sampling, num_seqs, logger) -> dict:
+    """Dedup ya aplicado. Escribe seq y mpnn sin correr AlphaFold; el modelo AF solo aportó la longitud del binder."""
+    data = []
+    with open(f"{loc}/design.fasta", "w", encoding="utf-8") as fasta:
+        for n, (seq, score, _key) in enumerate(accepted):
+            row = {"design": 0, "n": n, "mpnn": score, "seq": seq}
+            data.append(row)
+            score_line = [f"design:0 n:{n}", f"mpnn:{score:.3f}"]
+            fasta.write(f'>{"|".join(score_line)}\n{seq}\n')
+    labels = ["design", "n", "mpnn", "seq"]
+    with open(f"{loc}/mpnn_results.csv", "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=labels, extrasaction="ignore")
+        writer.writeheader()
+        for row in data:
+            writer.writerow(row)
+    stats = {
+        "attempts_used": attempts,
+        "accepted": len(accepted),
+        "skipped_db_duplicates": skipped_db,
+        "skipped_batch_duplicates": skipped_batch,
+        "capped": len(accepted) < num_seqs,
+        "sec_sampling": round(sec_sampling, 3),
+        "sec_alphafold": 0.0,
+        "sample_only": True,
+    }
+    (Path(loc) / "run_stats.json").write_text(json.dumps(stats), encoding="utf-8")
+    if logger is not None:
+        logger.info("Saved %s/mpnn_results.csv with %d sequences (sample_only)", loc, len(accepted))
+    return stats
+
+
 def run_unique_design(
     *,
     loc: str,
@@ -108,6 +139,7 @@ def run_unique_design(
     logger=None,
     round_size: int | None = None,
     max_round_size: int = DEFAULT_MAX_ROUND_SIZE,
+    sample_only: bool = False,
 ) -> dict:
     os.makedirs(loc, exist_ok=True)
     os.makedirs(f"{loc}/all_pdb", exist_ok=True)
@@ -190,6 +222,9 @@ def run_unique_design(
             len(accepted),
             num_seqs - len(accepted),
         )
+
+    if sample_only:
+        return _write_sampled_only(loc, accepted, attempts, skipped_db, skipped_batch, sec_sampling, num_seqs, logger)
 
     af_started = time.perf_counter()
     write_progress(loc, "alphafold", attempts, len(accepted), num_seqs)
